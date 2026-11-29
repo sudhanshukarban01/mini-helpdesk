@@ -25,11 +25,11 @@ Currently implemented:
 - PostgreSQL
 - JUnit and Spring MockMvc
 - H2 for isolated API tests
+- Docker and Docker Compose for local Jenkins infrastructure
+- Jenkins controller and a separate Java build agent
 
 Planned:
 
-- Docker and Docker Compose
-- Jenkins
 - SonarQube and Trivy
 - kind, Kubernetes, and Helm
 - Argo CD
@@ -129,6 +129,107 @@ Build a traceable delivery workflow that:
 
 Staging and production will be separate local learning environments.
 They will not provide real infrastructure high availability.
+
+## Local Jenkins setup
+
+The Jenkins controller manages jobs, credentials, scheduling, and build history.
+A separate inbound agent checks out the repository and executes Maven builds.
+The controller has zero build executors; `java-agent` has one executor and the
+labels `java17 maven linux`.
+
+Jenkins runs on Java 21. Application builds use Java 17 from
+`/opt/java/build-jdk17` and Maven from `/opt/maven` inside the agent image.
+The agent connects to `http://controller:8080/` using WebSocket transport.
+The browser-facing Jenkins URL is http://localhost:8081/.
+
+### Files and prerequisites
+
+- `jenkins/compose.yaml`: controller, agent, network, and persistent volumes.
+- `jenkins/agent/Dockerfile`: inbound agent with Git, Maven, and the build JDK.
+- `jenkins/.env.example`: example agent configuration without credentials.
+- Docker Desktop must be running. Keep other unused lab services stopped on
+  memory-constrained machines.
+
+All commands below run from the repository root.
+
+### First-time setup
+
+Create `jenkins/.env` using `jenkins/.env.example` as a guide. Initially leave
+`JENKINS_AGENT_SECRET` empty, then start only the controller:
+
+```bash
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml up -d controller
+```
+
+Retrieve the initial administrator password locally:
+
+```bash
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml exec controller cat /var/jenkins_home/secrets/initialAdminPassword
+```
+
+Open http://localhost:8081/, install the suggested plugins, and create an
+administrator account. Confirm Git, Pipeline, Credentials Binding, and JUnit
+plugins are installed. Set the built-in node's executor count to zero.
+
+Register a permanent agent named `java-agent` with one executor, remote root
+`/home/jenkins/agent`, and labels `java17 maven linux`. Restrict it to jobs with
+matching label expressions and select the inbound connection launch method.
+Copy the generated agent secret into `jenkins/.env` as `JENKINS_AGENT_SECRET`.
+Never commit that file or include the secret in logs or screenshots.
+
+Build the agent and start it:
+
+```bash
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml --profile agent build agent
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml --profile agent up -d
+```
+
+Confirm the agent is online in Jenkins. After changing its environment file,
+recreate the agent container to apply the changes.
+
+### Bootstrap build job
+
+Create a Freestyle job named `mini-helpdesk-bootstrap` and restrict it to the
+`java17` label. Configure Git checkout of this repository's `main` branch.
+Private repositories require a read-only Git credential stored in Jenkins
+Credentials, not in the repository URL or build script.
+
+Use this Execute shell build step:
+
+```sh
+#!/bin/sh
+set -eu
+export JAVA_HOME=/opt/java/build-jdk17
+export PATH="$JAVA_HOME/bin:/opt/maven/bin:$PATH"
+export MAVEN_OPTS="-Xmx384m"
+echo "Building on agent: $NODE_NAME"
+java -version
+mvn -version
+git rev-parse HEAD
+mvn -B -ntp clean verify
+```
+
+Publish JUnit reports from `target/surefire-reports/TEST-*.xml` and archive
+`target/mini-helpdesk-*.jar`. A successful build should run on `java-agent`,
+pass the three API tests, and provide a downloadable JAR. Tests use H2 and
+do not need PostgreSQL credentials.
+
+The bootstrap job is configured through the UI and persisted in the Jenkins
+home volume. A version-controlled Jenkinsfile is the next planned step.
+
+### Daily operations and persistence
+
+```bash
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml --profile agent up -d
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml ps
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml logs -f agent
+docker compose --env-file jenkins/.env -f jenkins/compose.yaml --profile agent down
+```
+
+The named volumes retain Jenkins configuration and credentials, agent
+workspaces, and the Maven dependency cache. Do not remove these volumes when
+stopping the lab. No application deployment or GitHub webhook is configured
+by this Jenkins foundation.
 
 ## Git workflow
 
